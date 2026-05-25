@@ -1,0 +1,6 @@
+# onegit server configuration
+listen=3000
+interface=0.0.0.0
+log=stdout info
+require_extensions=false
+plugin server/git_plugin.so /

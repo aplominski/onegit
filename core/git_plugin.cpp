@@ -1,0 +1,843 @@
+#include <hs-http/plugin_api.h>
+#include <cstdio>
+#include <string>
+#include <vector>
+#include <sstream>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cstring>
+#include <cstdlib>
+#include <algorithm>
+#include <sys/wait.h>
+
+#define REPO_DIR "repo"
+#define API_PREFIX ""
+#define API_URL API_PREFIX "/api"
+
+static PluginAPI* api = nullptr;
+
+// ====== Shell utilities ======
+
+static std::string shellEscape(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    out += "'";
+    return out;
+}
+
+struct ExecResult {
+    std::string output;
+    int exitCode;
+};
+
+static ExecResult execChecked(const std::string& cmd) {
+    ExecResult r;
+    r.exitCode = 0;
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (!pipe) { r.output = "ERROR"; r.exitCode = -1; return r; }
+    char buf[4096];
+    while (fgets(buf, sizeof(buf), pipe)) r.output += buf;
+    r.exitCode = WEXITSTATUS(pclose(pipe));
+    return r;
+}
+
+static std::string execOut(const std::string& cmd) {
+    return execChecked(cmd).output;
+}
+
+static std::string gitCmd(const std::string& repoDir, const std::string& args) {
+    return "git -C " + shellEscape(repoDir) + " " + args + " 2>&1";
+}
+
+static std::string trim(const std::string& s) {
+    size_t start = s.find_first_not_of(" \t\r\n");
+    size_t end = s.find_last_not_of(" \t\r\n");
+    if (start == std::string::npos) return "";
+    return s.substr(start, end - start + 1);
+}
+
+// ====== Repo utilities ======
+
+static std::vector<std::string> listRepos() {
+    std::vector<std::string> repos;
+    DIR* dir = opendir(REPO_DIR);
+    if (!dir) return repos;
+    struct dirent* entry;
+    while ((entry = readdir(dir))) {
+        if (entry->d_type == DT_DIR) {
+            std::string name = entry->d_name;
+            if (name == "." || name == "..") continue;
+            struct stat st;
+            std::string gitDir = std::string(REPO_DIR) + "/" + name + "/.git";
+            if (stat(gitDir.c_str(), &st) == 0) repos.push_back(name);
+        }
+    }
+    closedir(dir);
+    return repos;
+}
+
+static std::string repoDir(const std::string& name) {
+    return std::string(REPO_DIR) + "/" + name;
+}
+
+static bool isValidRepo(const std::string& name) {
+    if (name.empty() || name == "." || name == "..") return false;
+    if (name.find_first_of("/\\") != std::string::npos) return false;
+    struct stat st;
+    return stat(repoDir(name).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static std::string getQP(PluginRequest* req, const char* key) {
+    return api->get_query_param(req, key) ?: "";
+}
+
+// ====== JSON helpers ======
+
+static std::string escapeJSON(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out += c;
+        }
+    }
+    return out;
+}
+
+static std::string escapeHTML(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&#39;"; break;
+            default: out += c;
+        }
+    }
+    return out;
+}
+
+static std::string jsonStr(const std::string& s) {
+    return "\"" + escapeJSON(s) + "\"";
+}
+
+static void sendJSON(int fd, int status, const std::string& json) {
+    api->send_response(fd, status, "OK", "application/json",
+        (const unsigned char*)json.c_str(), json.size());
+}
+
+// ====== HTML helpers ======
+
+static void sendHTML(int fd, int status, const std::string& title, const std::string& body) {
+    std::string html = "<!DOCTYPE html>\n<html lang=\"pl\">\n<head>\n"
+        "<meta charset=\"UTF-8\">\n"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n"
+        "<title>" + escapeJSON(title) + "</title>\n"
+        "<link rel=\"stylesheet\" href=\"/style.css\">\n"
+        "</head>\n<body>\n";
+    html += body;
+    html += "<script src=\"/enhance.js\"></script>\n</body>\n</html>";
+    api->send_response(fd, status, "OK", "text/html",
+        (const unsigned char*)html.c_str(), html.size());
+}
+
+static std::string htmlHeader(const std::string& title) {
+    std::string h = "<div id=\"header\">\n";
+    h += "<a href=\"" API_PREFIX "/\" class=\"logo\">onegit</a>\n";
+    h += "<span class=\"subtitle\">minimal git client</span>\n";
+    h += "</div>\n";
+    if (!title.empty() && title != "repositories") {
+        h += "<div id=\"breadcrumb\">\n";
+        h += "<a href=\"" API_PREFIX "/\">repos</a>";
+        h += " / " + escapeJSON(title);
+        h += "</div>\n";
+    }
+    return h;
+}
+
+static std::string htmlFooter() {
+    return "<div id=\"footer\">generated by onegit</div>\n";
+}
+
+static std::string htmlTable(const std::string& headers, const std::string& rows) {
+    std::string t = "<table>\n<tr>";
+    t += headers;
+    t += "</tr>\n";
+    t += rows;
+    t += "</table>\n";
+    return t;
+}
+
+static std::string htmlTh(const std::string& label) {
+    return "<th>" + escapeJSON(label) + "</th>";
+}
+
+static std::string htmlTd(const std::string& content) {
+    return "<td>" + content + "</td>";
+}
+
+// ====== Markdown renderer ======
+
+static std::string renderMarkdown(const std::string& text) {
+    // Split into lines, process block-level first, then inline
+    std::istringstream stream(text);
+    std::string line;
+    std::string out;
+    bool inCodeBlock = false;
+    bool inParagraph = false;
+    bool inList = false;
+
+    auto flushParagraph = [&]() {
+        if (inParagraph) { out += "</p>\n"; inParagraph = false; }
+    };
+    auto flushList = [&]() {
+        if (inList) { out += "</ul>\n"; inList = false; }
+    };
+
+    // Apply basic inline formatting to already-escaped HTML text
+    auto inlineFormat = [](const std::string& s) -> std::string {
+        std::string r = s;
+        // Inline code: `code` -> <code>code</code>
+        {
+            size_t pos = 0;
+            while ((pos = r.find('`', pos)) != std::string::npos) {
+                size_t end = r.find('`', pos + 1);
+                if (end == std::string::npos) break;
+                std::string code = r.substr(pos + 1, end - pos - 1);
+                r.replace(pos, end - pos + 1, "<code>" + code + "</code>");
+                pos += 6 + code.size(); // <code></code>
+            }
+        }
+        // **bold**
+        {
+            size_t pos = 0;
+            while ((pos = r.find("**", pos)) != std::string::npos) {
+                size_t end = r.find("**", pos + 2);
+                if (end == std::string::npos) break;
+                std::string inner = r.substr(pos + 2, end - pos - 2);
+                r.replace(pos, end - pos + 2, "<strong>" + inner + "</strong>");
+                pos += 8 + inner.size();
+            }
+        }
+        // *italic*
+        {
+            size_t pos = 0;
+            while ((pos = r.find('*', pos)) != std::string::npos) {
+                size_t end = r.find('*', pos + 1);
+                if (end == std::string::npos) break;
+                // Skip if this is ** (bold)
+                if (pos + 1 < r.size() && r[pos + 1] == '*') { pos += 2; continue; }
+                std::string inner = r.substr(pos + 1, end - pos - 1);
+                r.replace(pos, end - pos + 1, "<em>" + inner + "</em>");
+                pos += 4 + inner.size();
+            }
+        }
+        return r;
+    };
+
+    while (std::getline(stream, line)) {
+        // Remove carriage return
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+
+        // Code block fence
+        if (line.substr(0, 3) == "```") {
+            flushParagraph();
+            flushList();
+            if (inCodeBlock) {
+                out += "</code></pre>\n";
+                inCodeBlock = false;
+            } else {
+                out += "<pre><code>";
+                inCodeBlock = true;
+            }
+            continue;
+        }
+
+        if (inCodeBlock) {
+            out += escapeHTML(line) + "\n";
+            continue;
+        }
+
+        // Empty line = paragraph break (also ends lists)
+        if (line.empty()) {
+            flushParagraph();
+            flushList();
+            continue;
+        }
+
+        // Horizontal rule
+        if (line == "---" || line == "***" || line == "___") {
+            flushParagraph();
+            flushList();
+            out += "<hr>\n";
+            continue;
+        }
+
+        // Headings
+        size_t headingLevel = 0;
+        size_t ci = 0;
+        while (ci < line.size() && line[ci] == '#') { headingLevel++; ci++; }
+        if (headingLevel > 0 && headingLevel <= 6 && ci < line.size() && line[ci] == ' ') {
+            flushParagraph();
+            flushList();
+            std::string content = line.substr(ci + 1);
+            out += "<h" + std::to_string(headingLevel) + ">" + inlineFormat(escapeHTML(content)) + "</h" + std::to_string(headingLevel) + ">\n";
+            continue;
+        }
+
+        // Unordered list
+        bool isList = false;
+        std::string listContent;
+        if (line.size() >= 2 && (line[0] == '-' || line[0] == '*') && line[1] == ' ') {
+            isList = true;
+            listContent = line.substr(2);
+        }
+
+        if (isList) {
+            flushParagraph();
+            if (!inList) { out += "<ul>\n"; inList = true; }
+            out += "<li>" + inlineFormat(escapeHTML(listContent)) + "</li>\n";
+            continue;
+        } else if (inList) {
+            flushList();
+        }
+
+        // Regular paragraph
+        if (!inParagraph) {
+            out += "<p>";
+            inParagraph = true;
+        } else {
+            out += "<br>\n";
+        }
+        out += inlineFormat(escapeHTML(line));
+    }
+
+    flushParagraph();
+    flushList();
+    if (inCodeBlock) out += "</code></pre>\n";
+
+    return out;
+}
+
+// ====== README finder ======
+
+static std::string findReadme(const std::string& repoDir, const std::string& branch) {
+    // Known README variants in order of preference
+    const char* variants[] = {
+        "README.md", "README", "README.rst", "README.txt",
+        "Readme.md", "Readme", "readme.md", "readme",
+        "README.markdown", "README.mkd"
+    };
+    for (const char* name : variants) {
+        auto r = execChecked("git -C " + shellEscape(repoDir) + " show " + shellEscape(branch) + ":" + shellEscape(name) + " 2>/dev/null");
+        if (r.exitCode == 0 && !r.output.empty()) {
+            return r.output;
+        }
+    }
+    return "";
+}
+
+// ====== HTML page: repo list ======
+
+static std::string pageRepoList() {
+    auto repos = listRepos();
+    std::string body = htmlHeader("repositories");
+
+    body += "<div id=\"content\">\n";
+
+    // Repo table
+    if (repos.empty()) {
+        body += "<p class=\"empty\">no repositories</p>\n";
+    } else {
+        std::string headers, rows;
+        headers += htmlTh("repository");
+        headers += htmlTh("branch");
+        headers += htmlTh("last commit");
+
+        for (const auto& name : repos) {
+            auto rd = repoDir(name);
+            std::string branch = trim(execOut(gitCmd(rd, "branch --show-current")));
+            std::string lastCommit = trim(execOut("git -C " + shellEscape(rd) + " log -1 --format=\"%h %s\" 2>/dev/null"));
+            if (lastCommit.empty()) lastCommit = "No commits found";
+
+            rows += "<tr>";
+            rows += htmlTd("<a href=\"" API_PREFIX "/?repo=" + escapeJSON(name) + "\">" + escapeJSON(name) + "</a>");
+            rows += htmlTd("<span class=\"branch\">" + escapeJSON(branch) + "</span>");
+            rows += htmlTd(escapeJSON(lastCommit));
+            rows += "</tr>\n";
+        }
+        body += htmlTable(headers, rows);
+    }
+
+    body += "</div>\n";
+    body += htmlFooter();
+    return body;
+}
+
+// ====== HTML page: repo summary ======
+
+static std::string pageRepoDetail(const std::string& repo, const std::string& branchParam = "", const std::string& path = "") {
+    auto rd = repoDir(repo);
+
+    // Determine effective branch
+    std::string currentBranch = trim(execOut("git -C " + shellEscape(rd) + " branch --show-current 2>/dev/null"));
+    std::string branch = branchParam.empty() ? currentBranch : branchParam;
+    if (branch.empty()) {
+        // Try to get first branch
+        std::string allBranches = execOut("git -C " + shellEscape(rd) + " branch --format=\"%(refname:short)\" 2>/dev/null");
+        std::istringstream bs(allBranches);
+        std::getline(bs, branch);
+        branch = trim(branch);
+    }
+
+    // List all branches for switcher
+    std::string branchesList = execOut("git -C " + shellEscape(rd) + " branch --format=\"%(refname:short)\" 2>/dev/null");
+
+    // Remote (fixed: direct command, bypass gitCmd's 2>&1)
+    std::string remote = trim(execOut("git -C " + shellEscape(rd) + " remote get-url origin 2>/dev/null"));
+
+    std::string body = htmlHeader(repo);
+
+    body += "<div id=\"content\">\n";
+
+    // ====== Branch bar ======
+    body += "<div class=\"branch-bar\">\n";
+    body += "<span class=\"repo-name\">" + escapeJSON(repo) + "</span>\n";
+    body += "<form method=\"get\" action=\"" API_PREFIX "/\" style=\"display:flex;align-items:center;gap:6px;flex:1\">\n";
+    body += "<input type=\"hidden\" name=\"repo\" value=\"" + escapeJSON(repo) + "\">\n";
+    body += "<input type=\"hidden\" name=\"path\" value=\"" + escapeJSON(path) + "\">\n";
+    body += "<label>branch:</label>\n";
+    body += "<select name=\"branch\" onchange=\"this.form.submit()\">\n";
+    std::istringstream bls(branchesList);
+    std::string bLine;
+    while (std::getline(bls, bLine)) {
+        bLine = trim(bLine);
+        if (bLine.empty()) continue;
+        body += "<option value=\"" + escapeJSON(bLine) + "\"";
+        if (bLine == branch) body += " selected";
+        body += ">" + escapeJSON(bLine) + "</option>\n";
+    }
+    body += "</select>\n";
+    body += "</form>\n";
+    if (!remote.empty())
+        body += "<span class=\"remote-info\">" + escapeJSON(remote) + "</span>\n";
+    body += "</div>\n";
+
+    // ====== Two-column layout ======
+    body += "<div class=\"repo-layout\">\n";
+
+    // ----- Left: Code panel (45%) -----
+    body += "<div class=\"code-panel\">\n";
+
+    // Determine if path is a file or directory by asking git
+    bool isDirectory = false;
+    bool isFile = false;
+    std::string checkPath = path;
+    if (!checkPath.empty() && checkPath.back() == '/') checkPath.pop_back();
+
+    if (path.empty()) {
+        isDirectory = true;
+    } else {
+        std::string typeOut = execOut("git -C " + shellEscape(rd) + " ls-tree " + shellEscape(branch) + " " + shellEscape(checkPath) + " 2>/dev/null");
+        if (!typeOut.empty()) {
+            // Format: <mode> <type> <hash>\t<name>
+            size_t sp1 = typeOut.find(' ');
+            if (sp1 != std::string::npos) {
+                size_t sp2 = typeOut.find(' ', sp1 + 1);
+                if (sp2 != std::string::npos) {
+                    std::string gitType = typeOut.substr(sp1 + 1, sp2 - sp1 - 1);
+                    isDirectory = (gitType == "tree");
+                    isFile = (gitType == "blob");
+                }
+            }
+        }
+    }
+
+    if (isFile) {
+        // Show file content
+        auto fileResult = execChecked("git -C " + shellEscape(rd) + " show " + shellEscape(branch) + ":" + shellEscape(checkPath) + " 2>/dev/null");
+        if (fileResult.exitCode != 0) {
+            body += "<div class=\"file-tree\"><div class=\"tree-header\">file not found</div></div>\n";
+        } else {
+            body += "<div class=\"file-content\">" + escapeHTML(fileResult.output) + "</div>\n";
+        }
+    } else if (isDirectory) {
+        // List directory contents using <branch>:<path> syntax
+        std::string treeish = branch;
+        if (!path.empty()) {
+            std::string dirPath = path;
+            if (dirPath.back() == '/') dirPath.pop_back();
+            treeish = branch + ":" + dirPath;
+        }
+        std::string lsCmd = "git -C " + shellEscape(rd) + " ls-tree " + shellEscape(treeish) + " 2>/dev/null";
+        std::string lsOut = execOut(lsCmd);
+
+        body += "<div class=\"file-tree\">\n";
+        body += "<div class=\"tree-header\">\n";
+        body += "<span>files</span>\n";
+        // Show path in right corner of header (hide when at root)
+        if (!path.empty()) {
+            std::string displayPath = "/" + (path.back() == '/' ? path.substr(0, path.size() - 1) : path);
+            body += "<span class=\"tree-path\">" + escapeHTML(displayPath) + "</span>\n";
+        }
+        body += "</div>\n";
+
+        if (lsOut.empty()) {
+            body += "<div class=\"tree-item file\"><span class=\"icon\">?</span>empty</div>\n";
+        } else {
+            std::istringstream lss(lsOut);
+            std::string line;
+            while (std::getline(lss, line)) {
+                if (line.empty()) continue;
+                // Format: <mode> <type> <hash>\t<name>
+                size_t tabPos = line.find('\t');
+                if (tabPos == std::string::npos) continue;
+                std::string meta = line.substr(0, tabPos);
+                std::string name = line.substr(tabPos + 1);
+
+                // Extract type (second field)
+                size_t firstSpace = meta.find(' ');
+                if (firstSpace == std::string::npos) continue;
+                size_t secondSpace = meta.find(' ', firstSpace + 1);
+                if (secondSpace == std::string::npos) continue;
+                std::string gitType = meta.substr(firstSpace + 1, secondSpace - firstSpace - 1);
+
+                std::string fullPath = checkPath.empty() ? name : checkPath + "/" + name;
+                if (gitType == "tree") {
+                    body += "<a class=\"tree-item dir\" href=\"" API_PREFIX "/?repo=" + escapeJSON(repo) + "&branch=" + escapeJSON(branch) + "&path=" + escapeJSON(fullPath) + "\">";
+                    body += "<span class=\"icon\">&#128450;</span>";
+                    body += "<span>" + escapeJSON(name) + "</span>";
+                    body += "</a>\n";
+                } else {
+                    body += "<a class=\"tree-item file\" href=\"" API_PREFIX "/?repo=" + escapeJSON(repo) + "&branch=" + escapeJSON(branch) + "&path=" + escapeJSON(fullPath) + "\">";
+                    body += "<span class=\"icon\">&#128459;</span>";
+                    body += "<span>" + escapeJSON(name) + "</span>";
+                    body += "</a>\n";
+                }
+            }
+        }
+        body += "</div>\n";
+    } else {
+        body += "<div class=\"file-tree\"><div class=\"tree-header\">file not found</div></div>\n";
+    }
+
+    body += "</div>\n";  // end code-panel
+
+    // ----- Gap -----
+    body += "<div class=\"layout-gap\"></div>\n";
+
+    // ----- Right: Info panel (45%) -----
+    body += "<div class=\"info-panel\">\n";
+
+    // Repo stats
+    {
+        std::string commitCount = trim(execOut("git -C " + shellEscape(rd) + " rev-list --count " + shellEscape(branch) + " 2>/dev/null"));
+        std::string branchCountStr = trim(execOut("git -C " + shellEscape(rd) + " branch --format=\"%(refname:short)\" 2>/dev/null | wc -l"));
+        std::string contributorCount = trim(execOut("git -C " + shellEscape(rd) + " log --format=\"%aN\" " + shellEscape(branch) + " 2>/dev/null | sort -u | wc -l"));
+        std::string fileCount = trim(execOut("git -C " + shellEscape(rd) + " ls-tree -r " + shellEscape(branch) + " --name-only 2>/dev/null | wc -l"));
+        std::string lastCommitTime = trim(execOut("git -C " + shellEscape(rd) + " log -1 --format=\"%ci\" " + shellEscape(branch) + " 2>/dev/null"));
+
+        bool hasStats = !commitCount.empty() || (!branchCountStr.empty() && branchCountStr != "0") || (!contributorCount.empty() && contributorCount != "0") || (!fileCount.empty() && fileCount != "0") || !lastCommitTime.empty();
+        if (hasStats) {
+            body += "<div class=\"stats-list\">\n";
+            if (!commitCount.empty())
+                body += "<div class=\"stat-row\"><span class=\"stat-key\">commits</span><span class=\"stat-val\">" + escapeJSON(commitCount) + "</span></div>\n";
+            if (!branchCountStr.empty() && branchCountStr != "0")
+                body += "<div class=\"stat-row\"><span class=\"stat-key\">branches</span><span class=\"stat-val\">" + escapeJSON(branchCountStr) + "</span></div>\n";
+            if (!contributorCount.empty() && contributorCount != "0")
+                body += "<div class=\"stat-row\"><span class=\"stat-key\">contributors</span><span class=\"stat-val\">" + escapeJSON(contributorCount) + "</span></div>\n";
+            if (!fileCount.empty() && fileCount != "0")
+                body += "<div class=\"stat-row\"><span class=\"stat-key\">files</span><span class=\"stat-val\">" + escapeJSON(fileCount) + "</span></div>\n";
+            if (!lastCommitTime.empty())
+                body += "<div class=\"stat-row\"><span class=\"stat-key\">last commit</span><span class=\"stat-val\">" + escapeJSON(lastCommitTime) + "</span></div>\n";
+            body += "</div>\n";
+        }
+    }
+
+    // Link to full history
+    body += "<div style=\"margin-top:16px;text-align:right\">\n";
+    body += "<a href=\"" API_PREFIX "/?page=log&repo=" + escapeJSON(repo) + "\" style=\"color:#58a6ff;font-size:12px;text-decoration:none\">view full history &rarr;</a>\n";
+    body += "</div>\n";
+
+    body += "</div>\n";  // end info-panel
+    body += "</div>\n";  // end repo-layout
+
+    // Render README at root (full width, outside the two-column layout)
+    if (path.empty()) {
+        std::string readmeContent = findReadme(rd, branch);
+        if (!readmeContent.empty()) {
+            body += "<div class=\"readme-box\">\n";
+            body += "<div class=\"readme-header\">README</div>\n";
+            body += "<div class=\"readme-body\">" + renderMarkdown(readmeContent) + "</div>\n";
+            body += "</div>\n";
+        }
+    }
+
+    body += "</div>\n";  // end content
+    body += htmlFooter();
+    return body;
+}
+
+// ====== HTML page: full log with pagination ======
+
+static std::string pageLog(const std::string& repo, int pageNum = 1) {
+    auto rd = repoDir(repo);
+    const int PER_PAGE = 20;
+    int skip = (pageNum - 1) * PER_PAGE;
+
+    // Get total commit count for pagination
+    std::string countStr = trim(execOut("git -C " + shellEscape(rd) + " rev-list --count HEAD 2>/dev/null"));
+    int totalCommits = 0;
+    try { totalCommits = countStr.empty() ? 0 : std::stoi(countStr); }
+    catch (...) { totalCommits = 0; }
+    int totalPages = (totalCommits + PER_PAGE - 1) / PER_PAGE;
+    if (totalPages < 1) totalPages = 1;
+
+    // Get paginated log with author, date, hash, message
+    std::string logOut = execOut("git -C " + shellEscape(rd) + " log --format=\"%H|%h|%an|%ad|%s\" --date=short --skip=" + std::to_string(skip) + " -" + std::to_string(PER_PAGE) + " 2>/dev/null");
+
+    std::string body = htmlHeader(repo + " / history");
+
+    body += "<div id=\"content\">\n";
+
+    // History bar
+    body += "<div class=\"history-bar\">\n";
+    body += "<div class=\"breadcrumb\">";
+    body += "<a href=\"" API_PREFIX "/\">repos</a> / ";
+    body += "<a href=\"" API_PREFIX "/?repo=" + escapeJSON(repo) + "\">" + escapeJSON(repo) + "</a> / history";
+    body += "</div>\n";
+    body += "<span class=\"count\">" + std::to_string(totalCommits) + " commits</span>\n";
+    body += "</div>\n";
+
+    if (logOut.empty()) {
+        body += "<p class=\"empty\">No commits found</p>\n";
+    } else {
+        body += "<div class=\"commit-list\">\n";
+
+        std::istringstream ss(logOut);
+        std::string line;
+        while (std::getline(ss, line)) {
+            if (line.empty()) continue;
+
+            // Format: fullHash|shortHash|author|date|message
+            std::string fullHash, shortHash, author, date, msg;
+            size_t p1 = line.find('|');
+            if (p1 == std::string::npos) continue;
+            fullHash = line.substr(0, p1);
+            size_t p2 = line.find('|', p1 + 1);
+            if (p2 == std::string::npos) continue;
+            shortHash = line.substr(p1 + 1, p2 - p1 - 1);
+            size_t p3 = line.find('|', p2 + 1);
+            if (p3 == std::string::npos) continue;
+            author = line.substr(p2 + 1, p3 - p2 - 1);
+            size_t p4 = line.find('|', p3 + 1);
+            if (p4 == std::string::npos) continue;
+            date = line.substr(p3 + 1, p4 - p3 - 1);
+            msg = line.substr(p4 + 1);
+
+            body += "<div class=\"commit-item\">\n";
+            body += "<span class=\"commit-icon\">&#128459;</span>\n";
+            body += "<div class=\"commit-body\">\n";
+            body += "<div class=\"commit-msg\">" + escapeJSON(msg) + "</div>\n";
+            body += "<div class=\"commit-meta\">\n";
+            body += "<a class=\"commit-hash-link\" href=\"\">" + escapeJSON(shortHash) + "</a>\n";
+            body += "<span class=\"commit-author\">" + escapeJSON(author) + "</span>\n";
+            body += "<span class=\"commit-date\">" + escapeJSON(date) + "</span>\n";
+            body += "</div>\n";
+            body += "</div>\n";
+            body += "</div>\n";
+        }
+        body += "</div>\n";
+
+        // Pagination
+        if (totalPages > 1) {
+            body += "<div class=\"pagination\">\n";
+
+            // Previous button
+            if (pageNum > 1) {
+                body += "<a class=\"page-btn\" href=\"" API_PREFIX "/?page=log&repo=" + escapeJSON(repo) + "&pagenum=" + std::to_string(pageNum - 1) + "\">&larr; Previous</a>\n";
+            } else {
+                body += "<span class=\"page-btn disabled\">&larr; Previous</span>\n";
+            }
+
+            body += "<span class=\"page-info\">Page " + std::to_string(pageNum) + " of " + std::to_string(totalPages) + "</span>\n";
+
+            // Next button
+            if (pageNum < totalPages) {
+                body += "<a class=\"page-btn\" href=\"" API_PREFIX "/?page=log&repo=" + escapeJSON(repo) + "&pagenum=" + std::to_string(pageNum + 1) + "\">Next &rarr;</a>\n";
+            } else {
+                body += "<span class=\"page-btn disabled\">Next &rarr;</span>\n";
+            }
+
+            body += "</div>\n";
+        }
+    }
+
+    body += "</div>\n";
+    body += htmlFooter();
+    return body;
+}
+
+// ====== JSON API handlers ======
+
+static void apiRepos(int fd) {
+    auto repos = listRepos();
+    std::string json = "[";
+    for (size_t i = 0; i < repos.size(); i++) {
+        if (i > 0) json += ",";
+        std::string branch = trim(execOut(gitCmd(repoDir(repos[i]), "branch --show-current")));
+        json += "{";
+        json += jsonStr("name") + ":" + jsonStr(repos[i]);
+        json += "," + jsonStr("branch") + ":" + jsonStr(branch);
+        json += "}";
+    }
+    json += "]";
+    sendJSON(fd, 200, json);
+}
+
+static void apiLog(int fd, const std::string& repo) {
+    auto rd = repoDir(repo);
+    std::string logOut = execOut("git -C " + shellEscape(rd) + " log --oneline --decorate -30 2>/dev/null");
+    std::string branch = trim(execOut(gitCmd(rd, "branch --show-current")));
+
+    std::string json = "{";
+    json += jsonStr("name") + ":" + jsonStr(repo) + ",";
+    json += jsonStr("branch") + ":" + jsonStr(branch) + ",";
+    json += jsonStr("log") + ":[";
+    std::istringstream ss(logOut);
+    std::string line;
+    bool first = true;
+    while (std::getline(ss, line)) {
+        if (line.empty()) continue;
+        if (!first) json += ",";
+        first = false;
+        size_t sp = line.find(' ');
+        std::string hash = (sp != std::string::npos) ? line.substr(0, sp) : line;
+        std::string msg  = (sp != std::string::npos) ? line.substr(sp + 1) : "";
+        json += "{";
+        json += jsonStr("hash") + ":" + jsonStr(hash) + ",";
+        json += jsonStr("message") + ":" + jsonStr(msg);
+        json += "}";
+    }
+    json += "]}";
+    sendJSON(fd, 200, json);
+}
+
+// ====== Endpoint handlers ======
+
+static int handleRoot(PluginRequest* req) {
+    std::string page = getQP(req, "page");
+    std::string repo = getQP(req, "repo");
+    std::string branch = getQP(req, "branch");
+    std::string path = getQP(req, "path");
+
+    if (page == "log" && !repo.empty() && isValidRepo(repo)) {
+        int pageNum = 1;
+        std::string pnStr = getQP(req, "pagenum");
+        if (!pnStr.empty()) {
+            try { pageNum = std::max(1, std::stoi(pnStr)); }
+            catch (...) { pageNum = 1; }
+        }
+        auto body = pageLog(repo, pageNum);
+        sendHTML(req->client_fd, 200, repo + " / history", body);
+        return 0;
+    }
+
+    if (!repo.empty() && isValidRepo(repo)) {
+        auto body = pageRepoDetail(repo, branch, path);
+        sendHTML(req->client_fd, 200, repo, body);
+        return 0;
+    }
+
+    auto body = pageRepoList();
+    sendHTML(req->client_fd, 200, "repositories", body);
+    return 0;
+}
+
+static int handleAPI(PluginRequest* req) {
+    std::string action = getQP(req, "action");
+    std::string repo   = getQP(req, "repo");
+    std::string method = req->method ? req->method : "GET";
+
+    // Parse urlencoded form body
+    if (method == "POST" && action.empty() && req->body && req->body_len > 0) {
+        std::string body((const char*)req->body, req->body_len);
+        auto extractParam = [&](const char* key) -> std::string {
+            std::string k = key;
+            auto pos = body.find(k + "=");
+            if (pos == std::string::npos) return "";
+            pos += k.size() + 1;
+            auto end = body.find('&', pos);
+            if (end == std::string::npos) end = body.size();
+            return body.substr(pos, end - pos);
+        };
+        if (action.empty()) action = extractParam("action");
+        if (repo.empty()) repo = extractParam("repo");
+    }
+
+    if (action == "repos") { apiRepos(req->client_fd); return 0; }
+
+    if (action == "log" && !repo.empty()) {
+        if (!isValidRepo(repo)) { sendJSON(req->client_fd, 404, "{\"error\":" + jsonStr("Not found") + "}"); return 0; }
+        apiLog(req->client_fd, repo);
+        return 0;
+    }
+
+    sendJSON(req->client_fd, 404, "{\"error\":" + jsonStr("Unknown API call") + "}");
+    return 0;
+}
+
+// ====== Plugin init ======
+
+static int init(PluginAPI* plugin_api) {
+    api = plugin_api;
+    api->log(LOG_INFO, "Git plugin initialized");
+    struct stat st;
+    if (stat(REPO_DIR, &st) != 0) {
+        mkdir(REPO_DIR, 0755);
+        api->log(LOG_INFO, "Created repo directory");
+    }
+    return 0;
+}
+
+static void cleanup(void) {
+    api->log(LOG_INFO, "Git plugin cleanup");
+}
+
+// ====== Static asset handlers ======
+
+#include "style_css.h"
+#include "enhance_js.h"
+
+static int handleStyleCSS(PluginRequest* req) {
+    (void)req;
+    api->send_response(req->client_fd, 200, "OK", "text/css",
+        (const unsigned char*)style_css, style_css_len);
+    return 0;
+}
+
+static int handleEnhanceJS(PluginRequest* req) {
+    (void)req;
+    api->send_response(req->client_fd, 200, "OK", "application/javascript",
+        (const unsigned char*)enhance_js, enhance_js_len);
+    return 0;
+}
+
+PluginEndpoint endpoints[] = {
+    { "/style.css", handleStyleCSS },
+    { "/enhance.js", handleEnhanceJS },
+    { "/", handleRoot },
+    { "/api", handleAPI },
+};
+
+PLUGIN_INIT("GitPlugin", init, cleanup, endpoints);
