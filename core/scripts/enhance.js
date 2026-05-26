@@ -23,6 +23,7 @@
       el.style.cursor = 'pointer';
       el.addEventListener('click', function(e) {
         e.preventDefault();
+        e.stopPropagation();
         var hash = this.textContent.trim();
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(hash).then(function() {

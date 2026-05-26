@@ -178,11 +178,8 @@ a:hover {
 .tree-item {
   display: flex;
   align-items: center;
-  gap: 6px;
   padding: 4px 10px;
   font-size: 12px;
-  color: #c9d1d9;
-  text-decoration: none;
   border-bottom: 1px solid #21262d;
 }
 .tree-item:last-child { border-bottom: none; }
@@ -190,6 +187,93 @@ a:hover {
 .tree-item .icon { flex-shrink: 0; width: 16px; text-align: center; }
 .tree-item.dir .icon { color: #d29922; }
 .tree-item.file .icon { color: #8b949e; }
+.tree-item-link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #c9d1d9;
+  text-decoration: none;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+.tree-item-link:hover { color: #58a6ff; text-decoration: none; }
+.item-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.item-commit-link {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: #8b949e;
+  text-decoration: none;
+  overflow: hidden;
+  min-width: 0;
+  padding-left: 12px;
+}
+.item-commit-link:hover .item-commit-msg { color: #58a6ff; }
+.item-commit-msg {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 260px;
+  color: #8b949e;
+}
+.item-commit-meta { color: #484f58; white-space: nowrap; }
+.item-commit-date { color: #484f58; white-space: nowrap; }
+
+.file-wrapper {
+  border: 1px solid #30363d;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.file-wrapper .file-content {
+  border: none;
+  border-radius: 0;
+}
+.file-commit-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 12px;
+  background: #161b22;
+  border-bottom: 1px solid #30363d;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+.file-commit-bar:hover {
+  background: #1c2128;
+}
+.fcb-hash {
+  color: #58a6ff;
+  font-family: 'DejaVu Sans Mono', 'Cascadia Code', 'Fira Code', monospace;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.fcb-msg {
+  color: #c9d1d9;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.file-commit-bar:hover .fcb-msg { color: #58a6ff; }
+.fcb-author {
+  color: #8b949e;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.fcb-date {
+  color: #484f58;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-size: 11px;
+}
 
 .file-content {
   background: #0d1117;
@@ -339,3 +423,129 @@ a:hover {
 .page-btn:disabled,
 .page-btn.disabled { opacity: 0.4; pointer-events: none; }
 .page-info { font-size: 12px; color: #8b949e; }
+
+/* ====== Commit detail page ====== */
+.commit-detail {
+  border: 1px solid #30363d;
+  border-radius: 4px;
+  overflow: hidden;
+  margin-bottom: 16px;
+}
+.commit-detail-msg {
+  padding: 10px 12px;
+  background: #161b22;
+  border-bottom: 1px solid #30363d;
+  font-size: 16px;
+  font-weight: 600;
+  color: #f0f6fc;
+  line-height: 1.4;
+  word-break: break-word;
+}
+.commit-detail-body {
+  padding: 8px 12px;
+  background: #0d1117;
+  border-bottom: 1px solid #30363d;
+  font-size: 13px;
+  font-weight: 400;
+  color: #8b949e;
+  white-space: pre-wrap;
+  font-family: 'DejaVu Sans Mono', 'Cascadia Code', 'Fira Code', monospace;
+}
+.commit-detail-meta {
+  padding: 6px 12px;
+  background: #0d1117;
+  border-bottom: 1px solid #30363d;
+}
+.meta-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 2px 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.meta-key {
+  color: #8b949e;
+  min-width: 60px;
+  flex-shrink: 0;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
+.meta-val {
+  color: #c9d1d9;
+  word-break: break-all;
+}
+.meta-val.mono {
+  font-family: 'DejaVu Sans Mono', 'Cascadia Code', 'Fira Code', monospace;
+  font-size: 11px;
+}
+.commit-detail-stats {
+  padding: 6px 12px;
+  background: #0d1117;
+  font-size: 12px;
+  color: #8b949e;
+}
+
+/* ====== Diff display ====== */
+.diff-files {
+  margin-top: 0;
+}
+.diff-file {
+  border: 1px solid #30363d;
+  border-radius: 4px;
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+.diff-file-header {
+  padding: 6px 10px;
+  background: #161b22;
+  border-bottom: 1px solid #30363d;
+  font-size: 12px;
+  color: #e6edf3;
+  font-weight: 500;
+  font-family: 'DejaVu Sans Mono', 'Cascadia Code', 'Fira Code', monospace;
+}
+.diff-file-body {
+  background: #0d1117;
+  overflow-x: auto;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.diff-line {
+  padding: 0 10px;
+  white-space: pre;
+  font-family: 'DejaVu Sans Mono', 'Cascadia Code', 'Fira Code', monospace;
+  min-height: 18px;
+}
+.diff-add {
+  background: #12261e;
+  color: #3fb950;
+}
+.diff-del {
+  background: #261414;
+  color: #f85149;
+}
+.diff-hunk {
+  background: #0d1117;
+  color: #58a6ff;
+  font-weight: 500;
+}
+.diff-ctx {
+  color: #c9d1d9;
+}
+.diff-empty {
+  color: transparent;
+}
+.diff-separator {
+  color: #484f58;
+  font-style: italic;
+}
+.diff-file-ref {
+  color: #8b949e;
+}
+
+/* Make entire commit row clickable */
+.commit-item {
+  cursor: pointer;
+}

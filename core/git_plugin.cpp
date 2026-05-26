@@ -384,6 +384,40 @@ static std::string pageRepoList() {
     return body;
 }
 
+// ====== Last commit info for a file/directory ======
+
+struct LastCommitInfo {
+    std::string hash;
+    std::string shortHash;
+    std::string message;
+    std::string author;
+    std::string date;
+};
+
+static LastCommitInfo getLastCommit(const std::string& repoDir, const std::string& branch, const std::string& path) {
+    LastCommitInfo info;
+    std::string cmd = "git -C " + shellEscape(repoDir)
+        + " log -1 --format=\"%H|%h|%s|%an|%ad\" --date=short "
+        + shellEscape(branch) + " -- " + shellEscape(path) + " 2>/dev/null";
+    std::string out = trim(execOut(cmd));
+    if (out.empty() || out == "ERROR") return info;
+
+    size_t p1 = out.find('|');
+    if (p1 == std::string::npos) return info;
+    info.hash = out.substr(0, p1);
+    size_t p2 = out.find('|', p1 + 1);
+    if (p2 == std::string::npos) return info;
+    info.shortHash = out.substr(p1 + 1, p2 - p1 - 1);
+    size_t p3 = out.find('|', p2 + 1);
+    if (p3 == std::string::npos) return info;
+    info.message = out.substr(p2 + 1, p3 - p2 - 1);
+    size_t p4 = out.find('|', p3 + 1);
+    if (p4 == std::string::npos) return info;
+    info.author = out.substr(p3 + 1, p4 - p3 - 1);
+    info.date = out.substr(p4 + 1);
+    return info;
+}
+
 // ====== HTML page: repo summary ======
 
 static std::string pageRepoDetail(const std::string& repo, const std::string& branchParam = "", const std::string& path = "") {
@@ -464,12 +498,25 @@ static std::string pageRepoDetail(const std::string& repo, const std::string& br
     }
 
     if (isFile) {
-        // Show file content
+        // Show file content with commit info bar above
         auto fileResult = execChecked("git -C " + shellEscape(rd) + " show " + shellEscape(branch) + ":" + shellEscape(checkPath) + " 2>/dev/null");
         if (fileResult.exitCode != 0) {
             body += "<div class=\"file-tree\"><div class=\"tree-header\">file not found</div></div>\n";
         } else {
-            body += "<div class=\"file-content\">" + escapeHTML(fileResult.output) + "</div>\n";
+            auto lastCommit = getLastCommit(rd, branch, checkPath);
+            if (!lastCommit.hash.empty()) {
+                body += "<div class=\"file-wrapper\">\n";
+                body += "<div class=\"file-commit-bar\" onclick=\"window.location='" API_PREFIX "/?page=commit&amp;repo=" + escapeJSON(repo) + "&amp;hash=" + lastCommit.hash + "'\">\n";
+                body += "<span class=\"fcb-hash\">" + escapeJSON(lastCommit.shortHash) + "</span>\n";
+                body += "<span class=\"fcb-msg\">" + escapeHTML(lastCommit.message) + "</span>\n";
+                body += "<span class=\"fcb-author\">" + escapeHTML(lastCommit.author) + "</span>\n";
+                body += "<span class=\"fcb-date\">" + escapeHTML(lastCommit.date) + "</span>\n";
+                body += "</div>\n";
+                body += "<div class=\"file-content\">" + escapeHTML(fileResult.output) + "</div>\n";
+                body += "</div>\n";
+            } else {
+                body += "<div class=\"file-content\">" + escapeHTML(fileResult.output) + "</div>\n";
+            }
         }
     } else if (isDirectory) {
         // List directory contents using <branch>:<path> syntax
@@ -513,16 +560,38 @@ static std::string pageRepoDetail(const std::string& repo, const std::string& br
                 std::string gitType = meta.substr(firstSpace + 1, secondSpace - firstSpace - 1);
 
                 std::string fullPath = checkPath.empty() ? name : checkPath + "/" + name;
+
+                // Get last commit info for this path (like GitHub)
+                auto lastCommit = getLastCommit(rd, branch, fullPath);
+
                 if (gitType == "tree") {
-                    body += "<a class=\"tree-item dir\" href=\"" API_PREFIX "/?repo=" + escapeJSON(repo) + "&branch=" + escapeJSON(branch) + "&path=" + escapeJSON(fullPath) + "\">";
+                    body += "<div class=\"tree-item dir\">\n";
+                    body += "<a class=\"tree-item-link\" href=\"" API_PREFIX "/?repo=" + escapeJSON(repo) + "&branch=" + escapeJSON(branch) + "&path=" + escapeJSON(fullPath) + "\">";
                     body += "<span class=\"icon\">&#128450;</span>";
-                    body += "<span>" + escapeJSON(name) + "</span>";
-                    body += "</a>\n";
+                    body += "<span class=\"item-name\">" + escapeJSON(name) + "</span>";
+                    body += "</a>";
+                    if (!lastCommit.hash.empty()) {
+                        body += "<a class=\"item-commit-link\" href=\"" API_PREFIX "/?page=commit&amp;repo=" + escapeJSON(repo) + "&amp;hash=" + lastCommit.hash + "\">";
+                        body += "<span class=\"item-commit-msg\">" + escapeHTML(lastCommit.message) + "</span>";
+                        body += "<span class=\"item-commit-meta\">" + escapeHTML(lastCommit.author) + "</span>";
+                        body += "<span class=\"item-commit-date\">" + escapeHTML(lastCommit.date) + "</span>";
+                        body += "</a>";
+                    }
+                    body += "</div>\n";
                 } else {
-                    body += "<a class=\"tree-item file\" href=\"" API_PREFIX "/?repo=" + escapeJSON(repo) + "&branch=" + escapeJSON(branch) + "&path=" + escapeJSON(fullPath) + "\">";
+                    body += "<div class=\"tree-item file\">\n";
+                    body += "<a class=\"tree-item-link\" href=\"" API_PREFIX "/?repo=" + escapeJSON(repo) + "&branch=" + escapeJSON(branch) + "&path=" + escapeJSON(fullPath) + "\">";
                     body += "<span class=\"icon\">&#128459;</span>";
-                    body += "<span>" + escapeJSON(name) + "</span>";
-                    body += "</a>\n";
+                    body += "<span class=\"item-name\">" + escapeJSON(name) + "</span>";
+                    body += "</a>";
+                    if (!lastCommit.hash.empty()) {
+                        body += "<a class=\"item-commit-link\" href=\"" API_PREFIX "/?page=commit&amp;repo=" + escapeJSON(repo) + "&amp;hash=" + lastCommit.hash + "\">";
+                        body += "<span class=\"item-commit-msg\">" + escapeHTML(lastCommit.message) + "</span>";
+                        body += "<span class=\"item-commit-meta\">" + escapeHTML(lastCommit.author) + "</span>";
+                        body += "<span class=\"item-commit-date\">" + escapeHTML(lastCommit.date) + "</span>";
+                        body += "</a>";
+                    }
+                    body += "</div>\n";
                 }
             }
         }
@@ -588,6 +657,175 @@ static std::string pageRepoDetail(const std::string& repo, const std::string& br
     return body;
 }
 
+// ====== Diff syntax highlighting ======
+
+static std::string diffHighlight(const std::string& text) {
+    std::istringstream stream(text);
+    std::string line;
+    std::string out;
+    while (std::getline(stream, line)) {
+        if (line.empty()) {
+            out += "<div class=\"diff-line diff-empty\"><br></div>\n";
+        } else if (line.size() >= 2 && line[0] == 'd' && line.substr(0, 10) == "diff --git") {
+            out += "<div class=\"diff-line diff-separator\">" + escapeHTML(line) + "</div>\n";
+        } else if (line.size() >= 4 && (line.substr(0, 4) == "--- " || line.substr(0, 4) == "+++ ")) {
+            out += "<div class=\"diff-line diff-file-ref\">" + escapeHTML(line) + "</div>\n";
+        } else if (line.size() >= 2 && line[0] == '@' && line[1] == '@') {
+            out += "<div class=\"diff-line diff-hunk\">" + escapeHTML(line) + "</div>\n";
+        } else if (!line.empty() && line[0] == '+') {
+            out += "<div class=\"diff-line diff-add\">" + escapeHTML(line) + "</div>\n";
+        } else if (!line.empty() && line[0] == '-') {
+            out += "<div class=\"diff-line diff-del\">" + escapeHTML(line) + "</div>\n";
+        } else {
+            out += "<div class=\"diff-line diff-ctx\">" + escapeHTML(line) + "</div>\n";
+        }
+    }
+    return out;
+}
+
+// ====== HTML page: commit detail ======
+
+static std::string pageCommit(const std::string& repo, const std::string& hash) {
+    auto rd = repoDir(repo);
+
+    // Get full commit info
+    std::string infoOut = trim(execOut(gitCmd(rd, "log -1 --format=\"%H|%P|%an|%ae|%ad|%s\" --date=iso " + shellEscape(hash))));
+    if (infoOut.empty() || infoOut == "ERROR") {
+        std::string body = htmlHeader(repo + " / commit");
+        body += "<div id=\"content\">\n";
+        body += "<p class=\"empty\">Commit not found</p>\n";
+        body += "</div>\n";
+        body += htmlFooter();
+        return body;
+    }
+
+    std::string fullHash = hash;
+    std::string parents, author, authorEmail, date, msg;
+    size_t p1 = infoOut.find('|');
+    if (p1 != std::string::npos) {
+        fullHash = infoOut.substr(0, p1);
+        size_t p2 = infoOut.find('|', p1 + 1);
+        if (p2 != std::string::npos) {
+            parents = infoOut.substr(p1 + 1, p2 - p1 - 1);
+            size_t p3 = infoOut.find('|', p2 + 1);
+            if (p3 != std::string::npos) {
+                author = infoOut.substr(p2 + 1, p3 - p2 - 1);
+                size_t p4 = infoOut.find('|', p3 + 1);
+                if (p4 != std::string::npos) {
+                    authorEmail = infoOut.substr(p3 + 1, p4 - p3 - 1);
+                    size_t p5 = infoOut.find('|', p4 + 1);
+                    if (p5 != std::string::npos) {
+                        date = infoOut.substr(p4 + 1, p5 - p4 - 1);
+                        msg = infoOut.substr(p5 + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Get commit body
+    std::string bodyMsg = trim(execOut(gitCmd(rd, "log -1 --format=\"%b\" " + shellEscape(hash))));
+
+    // Get stat
+    std::string statOut = trim(execOut("git -C " + shellEscape(rd) + " show " + shellEscape(hash) + " --format=\"\" --stat 2>/dev/null"));
+
+    // Get diff (with -m for merge commits)
+    std::string diffOut = execOut("git -C " + shellEscape(rd) + " show -m " + shellEscape(hash) + " --format=\"\" -p 2>/dev/null");
+
+    std::string shortHash = fullHash.substr(0, std::min<size_t>(7, fullHash.size()));
+
+    std::string body;
+    body += htmlHeader(repo + " / commit");
+    body += "<div id=\"content\">\n";
+
+    // Breadcrumb
+    body += "<div class=\"history-bar\">\n";
+    body += "<div class=\"breadcrumb\">";
+    body += "<a href=\"" API_PREFIX "/\">repos</a> / ";
+    body += "<a href=\"" API_PREFIX "/?repo=" + escapeJSON(repo) + "\">" + escapeJSON(repo) + "</a> / ";
+    body += "<a href=\"" API_PREFIX "/?page=log&amp;repo=" + escapeJSON(repo) + "\">history</a> / commit";
+    body += "</div>\n";
+    body += "<span class=\"count\">" + escapeJSON(shortHash) + "</span>\n";
+    body += "</div>\n";
+
+    // Commit detail header
+    body += "<div class=\"commit-detail\">\n";
+    body += "<div class=\"commit-detail-msg\">" + escapeJSON(msg) + "</div>\n";
+    if (!bodyMsg.empty()) {
+        body += "<div class=\"commit-detail-body\">" + escapeHTML(bodyMsg) + "</div>\n";
+    }
+    body += "<div class=\"commit-detail-meta\">\n";
+    body += "<div class=\"meta-row\"><span class=\"meta-key\">commit</span><span class=\"meta-val mono commit-hash-link\" id=\"commit-full-hash\" style=\"cursor:pointer\">" + fullHash + "</span></div>\n";
+    if (!parents.empty()) {
+        body += "<div class=\"meta-row\"><span class=\"meta-key\">parent</span><span class=\"meta-val mono\">" + escapeJSON(parents) + "</span></div>\n";
+    }
+    body += "<div class=\"meta-row\"><span class=\"meta-key\">author</span><span class=\"meta-val\">" + escapeJSON(author) + " &lt;" + escapeJSON(authorEmail) + "&gt;</span></div>\n";
+    body += "<div class=\"meta-row\"><span class=\"meta-key\">date</span><span class=\"meta-val\">" + escapeJSON(date) + "</span></div>\n";
+    body += "</div>\n";
+
+    // Parse and display stat summary
+    if (!statOut.empty()) {
+        std::string summaryLine;
+        std::istringstream statStream(statOut);
+        std::string sline;
+        while (std::getline(statStream, sline)) {
+            if (!sline.empty() && sline.find('|') == std::string::npos) {
+                summaryLine = sline;
+            }
+        }
+        if (!summaryLine.empty()) {
+            body += "<div class=\"commit-detail-stats\">" + escapeJSON(trim(summaryLine)) + "</div>\n";
+        }
+    }
+
+    body += "</div>\n";
+
+    // Display diffs
+    if (!diffOut.empty()) {
+        body += "<div class=\"diff-files\">\n";
+
+        std::istringstream diffStream(diffOut);
+        std::string line;
+        std::string currentFile;
+        std::string currentDiff;
+
+        auto flushFile = [&]() {
+            if (!currentFile.empty() && !currentDiff.empty()) {
+                body += "<div class=\"diff-file\">\n";
+                body += "<div class=\"diff-file-header\">" + escapeJSON(currentFile) + "</div>\n";
+                body += "<div class=\"diff-file-body\">\n";
+                body += diffHighlight(currentDiff);
+                body += "</div>\n";
+                body += "</div>\n";
+            }
+        };
+
+        while (std::getline(diffStream, line)) {
+            if (line.size() >= 10 && line.substr(0, 10) == "diff --git") {
+                flushFile();
+                currentDiff.clear();
+                // Extract file name from "b/path"
+                size_t bpos = line.find(" b/");
+                if (bpos != std::string::npos) {
+                    currentFile = line.substr(bpos + 3);
+                } else {
+                    currentFile = line;
+                }
+                currentDiff += line + "\n";
+            } else {
+                currentDiff += line + "\n";
+            }
+        }
+        flushFile();
+
+        body += "</div>\n";
+    }
+
+    body += "</div>\n";
+    body += htmlFooter();
+    return body;
+}
+
 // ====== HTML page: full log with pagination ======
 
 static std::string pageLog(const std::string& repo, int pageNum = 1) {
@@ -645,7 +883,7 @@ static std::string pageLog(const std::string& repo, int pageNum = 1) {
             date = line.substr(p3 + 1, p4 - p3 - 1);
             msg = line.substr(p4 + 1);
 
-            body += "<div class=\"commit-item\">\n";
+            body += "<div class=\"commit-item\" onclick=\"window.location='" API_PREFIX "/?page=commit&amp;repo=" + escapeJSON(repo) + "&amp;hash=" + fullHash + "'\">\n";
             body += "<span class=\"commit-icon\">&#128459;</span>\n";
             body += "<div class=\"commit-body\">\n";
             body += "<div class=\"commit-msg\">" + escapeJSON(msg) + "</div>\n";
@@ -740,6 +978,13 @@ static int handleRoot(PluginRequest* req) {
     std::string repo = getQP(req, "repo");
     std::string branch = getQP(req, "branch");
     std::string path = getQP(req, "path");
+    std::string hash = getQP(req, "hash");
+
+    if (page == "commit" && !repo.empty() && !hash.empty() && isValidRepo(repo)) {
+        auto body = pageCommit(repo, hash);
+        sendHTML(req->client_fd, 200, repo + " / commit", body);
+        return 0;
+    }
 
     if (page == "log" && !repo.empty() && isValidRepo(repo)) {
         int pageNum = 1;
